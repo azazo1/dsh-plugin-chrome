@@ -130,6 +130,13 @@ describe('chrome 首次启动的审批', () => {
     expect((await gate.call('chrome_open', OPEN_ARGS)).kind).toBe('ask')
   })
 
+  it('结束的会话重新激活后重新申请启动许可', async () => {
+    const gate = harness()
+    gate.consent.grant('sess-0001')
+    gate.consent.revoke('sess-0001')
+    expect((await gate.call('chrome_open', OPEN_ARGS)).kind).toBe('ask')
+  })
+
   it('confirmFirstLaunch 关闭时完全不询问', async () => {
     const gate = harness({ confirmFirstLaunch: false })
     expect((await gate.call('chrome_open')).kind).toBe('allow')

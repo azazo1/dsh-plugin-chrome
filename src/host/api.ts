@@ -1,13 +1,8 @@
 /**
  * Web GUI API: status/control endpoints plus the live screencast WebSocket.
  *
- * Security posture (host serves only the browser GUI on loopback):
- *  - authentication is dsh's own trust fence, applied per request through
- *    `connection.requestRejection` (Host/Origin fence against DNS rebinding
- *    plus the browser session cookie); HTTP and the WebSocket upgrade both go
- *    through it, and a request that cannot be checked is refused, never
- *    silently admitted;
- *  - everything else here is business validation: sessionId is
+ * WebServer 负责来源和身份校验. 控制接口与画面流都只允许宿主所有者访问.
+ * Business validation: sessionId is
  *    whitelist-validated before it ever touches a path join, file reads accept
  *    bare file names only (no traversal), mutations require an
  *    application/json body, and the WebSocket handshake validates sessionId
@@ -34,34 +29,6 @@ const MAX_BODY_BYTES = 64 * 1024
 
 /** Collapse bursts of change events into one trailing status push. */
 const STATUS_BROADCAST_DEBOUNCE_MS = 120
-
-/**
- * dsh connection service, typed locally: this is a standalone published package
- * and must not import dsh internals.
- */
-type ConnectionHandle = { requestRejection(request: { headers: unknown }): 401 | 403 | undefined }
-
-/**
- * Apply dsh's trust fence to one request (HTTP route or WebSocket upgrade).
- *
- * These routes live outside `/api`, which is where the host normally mounts
- * its authentication, so nothing else guards them. The service is read lazily
- * per request on purpose: this plugin's apply can run before `connection` is
- * provided, and a handle cached then would stay undefined and disable
- * authentication for the rest of the process. A missing service fails closed.
- */
-function rejectionOf(webCtx: Context, req: IncomingMessage): 401 | 403 | 503 | undefined {
-  const connection = webCtx.get('connection') as ConnectionHandle | undefined
-  if (connection === undefined) return 503
-  return connection.requestRejection(req)
-}
-
-/** Reason phrase for the raw status line of a refused upgrade. */
-function rejectionReason(status: 401 | 403 | 503): string {
-  if (status === 401) return 'Unauthorized'
-  if (status === 403) return 'Forbidden'
-  return 'Service Unavailable'
-}
 
 function sendJson(res: ServerResponse, status: number, body: unknown): void {
   const data = JSON.stringify(body)
@@ -94,12 +61,7 @@ async function readJsonBody(req: IncomingMessage): Promise<Record<string, unknow
   }
 }
 
-/**
- * Mutations are parsed as JSON objects, so they must say so: a missing or wrong
- * Content-Type is a format error, not a trust check. Trust is dsh's connection
- * fence (see {@link rejectionOf}); comparing Origin against Host here would add
- * nothing, since a DNS-rebinding page satisfies both.
- */
+/** 写操作只接受 JSON 请求体. */
 function assertJsonContentType(req: IncomingMessage): void {
   const contentType = String(req.headers['content-type'] ?? '').split(';')[0].trim().toLowerCase()
   if (contentType !== 'application/json') throw new Error('Content-Type 必须为 application/json')
@@ -165,12 +127,14 @@ export function installApi(webCtx: Context, manager: ChromeManager): () => void 
     const sockets = viewers.get(session.sessionId)
     if (sockets === undefined || sockets.size === 0) return
     void session.status().then((status) => {
+      const current = manager.get(session.sessionId)
+      if (current !== session && (current !== undefined || status.running)) return
       const message: HostWsMessage = { type: 'status', status }
       const data = JSON.stringify(message)
       for (const socket of sockets) {
         if (socket.readyState === WebSocket.OPEN) socket.send(data)
       }
-    })
+    }).catch(() => { /* 窗口可能在读取标题时关闭. */ })
   }
 
   /** Debounced status fan-out: event bursts collapse into one push. */
@@ -225,15 +189,14 @@ export function installApi(webCtx: Context, manager: ChromeManager): () => void 
     }
   }
 
+  const stopWatching = manager.onOpened(wire)
   const disposeHttp = webCtx.webServer.register({
     kind: 'prefix',
     path: API_PREFIX,
-    handler: async (req, res) => {
-      // dsh's trust fence first: these routes are outside `/api`, so this is
-      // the only authentication they ever see.
-      const rejection = rejectionOf(webCtx, req)
-      if (rejection !== undefined) {
-        sendJson(res, rejection, { error: rejection === 503 ? 'dsh connection 服务不可用' : '请求未通过 dsh 认证' })
+    auth: 'required',
+    handler: async (req, res, peer) => {
+      if (peer?.principal.kind !== 'owner') {
+        sendJson(res, 403, { error: '只有宿主所有者可以管理浏览器' })
         return
       }
       try {
@@ -256,12 +219,7 @@ export function installApi(webCtx: Context, manager: ChromeManager): () => void 
         // ---- screenshots (read) ----
         if (req.method === 'GET' && path === `${API_PREFIX}/screenshots`) {
           const sessionId = requireSessionId(url.searchParams.get('sessionId'), 'sessionId')
-          const session = manager.get(sessionId)
-          if (session === undefined) {
-            sendJson(res, 200, { entries: [] })
-            return
-          }
-          sendJson(res, 200, { entries: screenshotHistory(session.screenshotsDir) })
+          sendJson(res, 200, { entries: screenshotHistory(manager.screenshotsDir(sessionId)) })
           return
         }
 
@@ -273,14 +231,9 @@ export function installApi(webCtx: Context, manager: ChromeManager): () => void 
             sendJson(res, 400, { error: '截图文件名无效' })
             return
           }
-          const session = manager.get(sessionId)
-          if (session === undefined) {
-            sendJson(res, 404, { error: '会话无 Chrome 窗口' })
-            return
-          }
           let buffer: Buffer
           try {
-            buffer = await readFile(join(session.screenshotsDir, name))
+            buffer = await readFile(join(manager.screenshotsDir(sessionId), name))
           } catch {
             sendJson(res, 404, { error: '截图文件不存在' })
             return
@@ -406,7 +359,7 @@ export function installApi(webCtx: Context, manager: ChromeManager): () => void 
     if (mapped !== undefined) wire(mapped)
     // Welcome with the live status (or an idle one when nothing is running).
     void (mapped?.status() ?? Promise.resolve(stoppedStatus(sessionId))).then((status) => {
-      if (socket.readyState !== WebSocket.OPEN) return
+      if (socket.readyState !== WebSocket.OPEN || manager.get(sessionId) !== mapped) return
       const welcome: HostWsMessage = { type: 'welcome', status }
       socket.send(JSON.stringify(welcome))
     }).catch(() => {})
@@ -432,13 +385,10 @@ export function installApi(webCtx: Context, manager: ChromeManager): () => void 
 
   const disposeUpgrade = webCtx.webServer.registerUpgrade({
     path: WS_PATH,
-    handler: (req, socket, head) => {
-      // Upgrades carry no Fetch Metadata, so dsh's fence (Host/Origin plus the
-      // session cookie) is the only gate the handshake ever gets.
-      const rejection = rejectionOf(webCtx, req)
-      if (rejection !== undefined) {
-        socket.write(`HTTP/1.1 ${String(rejection)} ${rejectionReason(rejection)}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`)
-        socket.destroy()
+    auth: 'required',
+    handler: (req, socket, head, peer) => {
+      if (peer?.principal.kind !== 'owner') {
+        socket.end('HTTP/1.1 403 Forbidden\r\nConnection: close\r\nContent-Length: 0\r\n\r\n')
         return
       }
       wss.handleUpgrade(req, socket, head, (ws) => {
@@ -448,12 +398,20 @@ export function installApi(webCtx: Context, manager: ChromeManager): () => void 
   })
 
   return () => {
+    stopWatching()
     disposeHttp()
     disposeUpgrade()
+    for (const session of wired) {
+      session.onEvent = null
+      session.onFrame = null
+    }
     for (const timer of statusTimers.values()) clearTimeout(timer)
     statusTimers.clear()
     for (const sockets of viewers.values()) {
-      for (const socket of sockets) socket.close(1001, 'plugin unloaded')
+      for (const socket of sockets) {
+        detachViewer(socket)
+        socket.close(1001, 'plugin unloaded')
+      }
     }
     viewers.clear()
     viewerTokens.clear()

@@ -33,6 +33,10 @@ export class LaunchConsent {
   grant(sessionId: string): void {
     this.granted.add(sessionId)
   }
+
+  revoke(sessionId: string): void {
+    this.granted.delete(sessionId)
+  }
 }
 
 /**

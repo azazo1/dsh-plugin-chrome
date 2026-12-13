@@ -7,6 +7,7 @@
  */
 export const CHROME_TAB_CSS = `
 .dsh-chrome-tab {
+  container-type: inline-size;
   display: flex;
   flex-direction: column;
   gap: 12px;
@@ -100,6 +101,8 @@ export const CHROME_TAB_CSS = `
 .dsh-chrome-tab__stage {
   flex: 1 1 auto;
   min-width: 0;
+  min-height: 180px;
+  aspect-ratio: 16 / 9;
   border: 1px solid var(--dsw-alias-border-l2);
   border-radius: 10px;
   background: var(--dsw-alias-bg-module-platform);
@@ -111,6 +114,7 @@ export const CHROME_TAB_CSS = `
 }
 .dsh-chrome-tab__stage canvas {
   display: block;
+  width: 100%;
   max-width: 100%;
   max-height: 420px;
   object-fit: contain;
@@ -150,6 +154,15 @@ export const CHROME_TAB_CSS = `
   border: 1px solid var(--dsw-alias-border-l2);
   border-radius: 10px;
   padding: 4px;
+}
+@container (max-width: 620px) {
+  .dsh-chrome-tab__panel { flex-direction: column; align-items: stretch; flex: none; }
+  .dsh-chrome-tab__tabs { flex-basis: auto; min-width: 0; max-height: 200px; }
+}
+.dsh-chrome-tab__views { display: inline-flex; gap: 2px; margin-inline-start: auto; }
+.dsh-chrome-tab__views button[aria-pressed=true] {
+  color: var(--dsw-alias-label-primary);
+  background: var(--dsw-alias-interactive-bg-active);
 }
 /* 一行 = 标题按钮 + 关闭按钮. 标题必须 flex:1 1 auto 且 min-width:0,
    否则被同行的关闭按钮挤到 min-content, 一个字母一行. */
@@ -235,6 +248,11 @@ export const CHROME_TAB_CSS = `
 export const zh = {
   'tab.label': 'Chrome',
   'state.running': '窗口运行中',
+  'state.connecting': '正在读取窗口状态...',
+  'state.retry': '连接中断, 正在重试...',
+  'state.waiting': '等待画面...',
+  'state.noShots': '本会话还没有截图',
+  'action.retry': '重新连接',
   'state.stopped': '窗口未打开',
   'state.streaming': '实时画面',
   'state.shots': '截图历史',
@@ -274,6 +292,11 @@ export const zh = {
 export const en = {
   'tab.label': 'Chrome',
   'state.running': 'Window running',
+  'state.connecting': 'Loading window status...',
+  'state.retry': 'Disconnected, retrying...',
+  'state.waiting': 'Waiting for video...',
+  'state.noShots': 'No screenshots for this session',
+  'action.retry': 'Reconnect',
   'state.stopped': 'Window closed',
   'state.streaming': 'Live view',
   'state.shots': 'Screenshots',

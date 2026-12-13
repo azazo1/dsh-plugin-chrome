@@ -11,9 +11,7 @@
  *   - an explicit open (the panel's Open button / chrome_open) still launches,
  *     and the already-connected viewer starts streaming from that window.
  *
- * The same surface is guarded by dsh's connection fence, so the fake host also
- * carries a connection stub: a rejected request is refused (and a missing
- * service fails closed) instead of reaching any route.
+ * 模拟 WebServer 在请求和握手时传入的 Peer, 验证只有宿主所有者可以访问.
  */
 import { createServer, type Server } from 'node:http'
 import type { AddressInfo } from 'node:net'
@@ -54,14 +52,16 @@ function nextMessage(socket: WebSocket, timeoutMs = 4000): Promise<HostWsMessage
   })
 }
 
-/** Await a refused WebSocket handshake and return the client-side error text. */
-function handshakeFailure(socket: WebSocket, timeoutMs = 4000): Promise<string> {
+/** 读取握手被拒时的 HTTP 状态码. */
+function handshakeFailure(socket: WebSocket, timeoutMs = 4000): Promise<number | undefined> {
   return new Promise((resolve, reject) => {
     const timer = setTimeout(() => reject(new Error('等待 WebSocket 握手被拒超时')), timeoutMs)
-    socket.once('error', (error: Error) => {
+    socket.once('unexpected-response', (_req, response) => {
       clearTimeout(timer)
-      resolve(error.message)
+      response.resume()
+      resolve(response.statusCode)
     })
+    socket.on('error', reject)
     socket.once('open', () => {
       clearTimeout(timer)
       reject(new Error('未认证的 WebSocket 握手被放行'))
@@ -77,41 +77,36 @@ describe('viewer connection policy', () => {
   let port = 0
   /** Session ids the manager was asked to launch (the assertion surface). */
   let launched: string[]
-  /** dsh connection stub state: present/absent and its verdict. */
-  let connectionPresent = true
-  let rejection: 401 | 403 | undefined
+  let peer: { principal: { kind: string } } | undefined
   const sockets: WebSocket[] = []
 
   beforeEach(async () => {
     dataRoot = mkdtempSync(join(tmpdir(), 'dsh-chrome-api-'))
     launched = []
-    connectionPresent = true
-    rejection = undefined
+    peer = { principal: { kind: 'owner' } }
     manager = new ChromeManager(resolveConfig({ idleTimeoutMs: 0 }), dataRoot, async (sessionId) => {
       launched.push(sessionId)
       return { browser: fakeBrowser(), adopted: false }
     })
 
     // Stand in for the host web server: one prefix route plus the upgrade hook.
-    let prefixHandler: ((req: unknown, res: unknown) => unknown) | undefined
-    let upgradeHandler: ((req: unknown, socket: unknown, head: unknown) => void) | undefined
+    let prefixHandler: ((req: unknown, res: unknown, caller: typeof peer) => unknown) | undefined
+    let upgradeHandler: ((req: unknown, socket: unknown, head: unknown, caller: typeof peer) => void) | undefined
     server = createServer((req, res) => {
-      void prefixHandler?.(req, res)
+      void prefixHandler?.(req, res, peer)
     })
     server.on('upgrade', (req, socket, head) => {
-      upgradeHandler?.(req, socket, head)
+      upgradeHandler?.(req, socket, head, peer)
     })
     const webCtx = {
-      // The routes ask the connection service per request; `undefined` here is
-      // the "service not mounted yet" case that must fail closed.
-      get: (name: string): unknown =>
-        name === 'connection' && connectionPresent ? { requestRejection: () => rejection } : undefined,
       webServer: {
-        register: (route: { handler: typeof prefixHandler }) => {
+        register: (route: { handler: typeof prefixHandler; auth: string }) => {
+          expect(route.auth).toBe('required')
           prefixHandler = route.handler
           return () => { prefixHandler = undefined }
         },
-        registerUpgrade: (route: { handler: typeof upgradeHandler }) => {
+        registerUpgrade: (route: { handler: typeof upgradeHandler; auth: string }) => {
+          expect(route.auth).toBe('required')
           upgradeHandler = route.handler
           return () => { upgradeHandler = undefined }
         },
@@ -180,6 +175,16 @@ describe('viewer connection policy', () => {
     expect(socket.readyState).toBe(WebSocket.OPEN)
   })
 
+  it('工具启动和重开窗口时, 已连接的面板无需请求状态即可跟随', async () => {
+    await connectViewer('session-tool')
+    const first = await manager.getOrLaunch('session-tool')
+    expect(first.hasScreencastWatchers()).toBe(true)
+    await manager.close('session-tool')
+    const second = await manager.getOrLaunch('session-tool')
+    expect(second.hasScreencastWatchers()).toBe(true)
+    expect(first.hasScreencastWatchers()).toBe(false)
+  })
+
   it('detaches the viewer when its socket closes', async () => {
     await fetch(`http://127.0.0.1:${String(port)}${API_PREFIX}/open`, {
       method: 'POST',
@@ -194,11 +199,11 @@ describe('viewer connection policy', () => {
     expect(manager.get('session-detach')?.hasScreencastWatchers()).toBe(false)
   })
 
-  it('refuses every route when the dsh connection fence rejects the request', async () => {
-    rejection = 401
+  it.each([undefined, { principal: { kind: 'guest' } }])('拒绝没有所有者身份的请求和握手: %j', async (caller) => {
+    peer = caller
 
     const res = await fetch(`http://127.0.0.1:${String(port)}${API_PREFIX}/status?sessionId=session-unauth`)
-    expect(res.status).toBe(401)
+    expect(res.status).toBe(403)
     expect(((await res.json()) as { error?: string }).error).toBeDefined()
     // Nothing behind the fence ran: no launch, no window.
     expect(launched).toEqual([])
@@ -206,17 +211,6 @@ describe('viewer connection policy', () => {
 
     const socket = new WebSocket(`ws://127.0.0.1:${String(port)}${WS_PATH}?sessionId=session-unauth`)
     sockets.push(socket)
-    expect(await handshakeFailure(socket)).toContain('401')
-  })
-
-  it('fails closed when the connection service is missing', async () => {
-    connectionPresent = false
-
-    const res = await fetch(`http://127.0.0.1:${String(port)}${API_PREFIX}/status?sessionId=session-noservice`)
-    expect(res.status).toBe(503)
-
-    const socket = new WebSocket(`ws://127.0.0.1:${String(port)}${WS_PATH}?sessionId=session-noservice`)
-    sockets.push(socket)
-    expect(await handshakeFailure(socket)).toContain('503')
+    expect(await handshakeFailure(socket)).toBe(403)
   })
 })

@@ -20,7 +20,6 @@ import type {} from '@deepseek-ai/dsh-client-ui-renderer/client'
 import type {} from '@deepseek-ai/dsh-client-ui-plugin-manager/client'
 // 类型引用: ctx.configForms 的 Context merge 由 ui-settings 声明.
 import type {} from '@deepseek-ai/dsh-client-ui-settings/client'
-import type { Translate } from '@deepseek-ai/dsh-client-ui-slots'
 import { ChromeTab, type ChromeTabProps } from './ChromeTab.tsx'
 import { ChromeLaunchCard } from './config/ChromeLaunchCard.tsx'
 import { ChromeLaunchCardController, type ChromeLaunchSettings } from './config/chrome-launch-form.ts'
@@ -72,8 +71,8 @@ function injectStyles(): () => void {
 }
 
 /** Register the session Chrome tab (independent of the settings surface). */
-function registerTab(ctx: Context, t: Translate): void {
-  ctx.slots.inject('conversation.view', () =>
+function registerTab(ctx: Context, t: ChromeTabProps['t']): void {
+  ctx.effect(() => ctx.slots.inject('conversation.view', () =>
     ctx.slots.register({
       name: 'conversation.view',
       id: 'chrome-hub',
@@ -82,7 +81,7 @@ function registerTab(ctx: Context, t: Translate): void {
       locale: NS,
       // rc.2 起会话作用域的 inject 回调按会话调用并收到 sessionId, owner props 不再携带它.
       inject: (sessionId: string): ChromeTabProps => ({ t, sessionId }),
-    }, ChromeTab))
+    }, ChromeTab)), 'dsh-plugin-chrome: session tab')
 }
 
 /**
@@ -118,7 +117,7 @@ function registerConfigCard(ctx: Context): void {
  * @param ctx - client plugin context (`slots`, `locale` injected).
  */
 export function apply(ctx: Context): void {
-  const t = ctx.locale.bind(NS) as unknown as Translate
+  const t = ctx.locale.bind(NS)
   ctx.effect(() => ctx.locale.register(NS, { zh, en }), 'dsh-plugin-chrome: dictionaries')
   ctx.effect(() => injectStyles(), 'dsh-plugin-chrome: styles')
 

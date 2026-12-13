@@ -14,7 +14,7 @@
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { Browser, Extension } from 'puppeteer-core'
 import { EXTENSIONS_DIR } from '../src/shared/contract.ts'
 import { resolveConfig } from '../src/host/config.ts'
@@ -107,6 +107,50 @@ describe('ChromeManager window revival', () => {
       return { browser: fake.browser, adopted: false }
     })
   }
+
+  it('启动中卸载时等待窗口回收, 不向观察者发布半初始化窗口', async () => {
+    const fake = fakeBrowser()
+    const close = vi.spyOn(fake.browser, 'close')
+    let launched!: () => void
+    let proceed!: () => void
+    const entered = new Promise<void>(resolve => { launched = resolve })
+    const finish = new Promise<void>(resolve => { proceed = resolve })
+    const manager = new ChromeManager(resolveConfig({ idleTimeoutMs: 0 }), dataRoot, async () => {
+      launched()
+      await finish
+      return { browser: fake.browser, adopted: false }
+    })
+    const published = vi.fn()
+    manager.onOpened(published)
+    const launch = manager.getOrLaunch('session-pending')
+    await entered
+    const disposing = manager.dispose()
+    proceed()
+    await expect(launch).rejects.toThrow()
+    await disposing
+    expect(close).toHaveBeenCalledTimes(1)
+    expect(published).not.toHaveBeenCalled()
+    expect(manager.all()).toHaveLength(0)
+    await expect(manager.getOrLaunch('session-pending')).rejects.toThrow()
+  })
+
+  it('观察者随目标标签页切换, 最后一个断开时停止画面流', async () => {
+    const manager = makeManager()
+    const session = await manager.getOrLaunch('session-stream')
+    const streams = [0, 1].map(() => ({ on: vi.fn(), send: vi.fn(async () => ({})), detach: vi.fn(async () => {}) }))
+    const pages = streams.map(stream => ({
+      url: () => 'about:blank', bringToFront: async () => {}, target: () => ({ createCDPSession: async () => stream }),
+    }))
+    vi.spyOn(session.browser, 'pages').mockResolvedValue(pages as never)
+    const viewer = {}
+    await session.addScreencastWatcher(viewer)
+    await session.run(() => session.selectPage(1))
+    expect(streams[0].detach).toHaveBeenCalledTimes(1)
+    expect(streams[1].send).toHaveBeenCalledWith('Page.startScreencast', expect.anything())
+    await session.removeScreencastWatcher(viewer)
+    expect(streams[1].detach).toHaveBeenCalledTimes(1)
+    await manager.dispose()
+  })
 
   it('reuses a live window instead of launching again', async () => {
     const manager = makeManager()

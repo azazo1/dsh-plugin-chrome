@@ -48,6 +48,12 @@ export function apply(ctx: Context, rawConfig: ConfigShape): void {
   // One consent record for the whole plugin instance: it holds the sessions
   // whose user already approved launching a window (see ./consent.ts).
   const consent = new LaunchConsent()
+  ctx.effect(() => () => manager.dispose(), 'dsh-plugin-chrome: chrome manager')
+  ctx.on('agent/disposed', ({ agent }) => {
+    const id = agent.session.id
+    consent.revoke(id)
+    return manager.close(id)
+  })
 
   // Optional attachment service (image blocks for the model). Probed per
   // call through ctx.get so tool registration never waits on a service
@@ -57,7 +63,7 @@ export function apply(ctx: Context, rawConfig: ConfigShape): void {
     config,
     consent,
     attachImage: async (data, mediaType) => {
-      const attachments = ctx.get('attachments') as { saveImage(input: { data: Uint8Array; mediaType: typeof mediaType }): Promise<import('@deepseek-ai/dsh-attachment').ImageAttachmentRef> } | undefined
+      const attachments = ctx.get('attachments')
       if (attachments === undefined) throw new Error('attachment service unavailable')
       return attachments.saveImage({ data, mediaType })
     },
@@ -65,18 +71,9 @@ export function apply(ctx: Context, rawConfig: ConfigShape): void {
 
   ctx.effect(() => registerTools(ctx, deps), 'dsh-plugin-chrome: tools')
 
-  // Web GUI API rides the optional webServer service: HTTP routes plus the
-  // screencast WebSocket. `connection` comes along because these routes live
-  // outside `/api`, where dsh normally authenticates: installApi applies the
-  // same fence per request. The effect wrapper re-registers cleanly when the
-  // service fiber replays.
-  ctx.inject(['webServer', 'connection'], (webCtx) => {
+  // WebServer 统一认证 HTTP 和 WebSocket 请求. 服务重载时重新注册路由.
+  ctx.inject(['webServer'], (webCtx) => {
     webCtx.effect(() => installApi(webCtx, manager), 'dsh-plugin-chrome: web api')
   })
 
-  // Plugin teardown: stop the idle reaper and close every session window.
-  ctx.effect(() => () => {
-    manager.dispose()
-    void manager.closeAll()
-  }, 'dsh-plugin-chrome: chrome manager')
 }

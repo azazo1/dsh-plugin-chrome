@@ -4,6 +4,11 @@ import { Context } from "@deepseek-ai/cordis";
 declare const zh: {
   'tab.label': string;
   'state.running': string;
+  'state.connecting': string;
+  'state.retry': string;
+  'state.waiting': string;
+  'state.noShots': string;
+  'action.retry': string;
   'state.stopped': string;
   'state.streaming': string;
   'state.shots': string;
@@ -42,6 +47,11 @@ declare const zh: {
 declare const en: {
   'tab.label': string;
   'state.running': string;
+  'state.connecting': string;
+  'state.retry': string;
+  'state.waiting': string;
+  'state.noShots': string;
+  'action.retry': string;
   'state.stopped': string;
   'state.streaming': string;
   'state.shots': string;

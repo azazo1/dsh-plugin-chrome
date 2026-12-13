@@ -75,6 +75,7 @@ export class SessionChrome {
   onEvent: ((detail: ChromeEventDetail) => void) | null = null
   /** Page currently producing screencast frames (CDP session). */
   private screencastCdp: CDPSession | null = null
+  private streamingPage: Page | undefined
   /** uid → element registry of the most recent snapshot (per this session). */
   uidRegistry: Map<string, UidEntry> = new Map()
   /** Drained once close() finishes (guards double-close races). */
@@ -90,13 +91,20 @@ export class SessionChrome {
     mkdirSync(this.screenshotsDir, { recursive: true })
     // Watch for the user closing the whole window.
     browser.on('disconnected', () => {
+      if (this.closed) return
       this.exited = true
       this.closed = true
+      this.stopFrameHeartbeat()
+      this.screencastWatchers.clear()
       this.notify({ kind: 'closed' })
     })
     // Keep the status fresh when tabs appear/disappear.
-    browser.on('targetcreated', () => this.notify())
-    browser.on('targetdestroyed', () => this.notify())
+    const tabsChanged = (): void => {
+      if (!this.hasScreencastWatchers() || this.closed) return
+      void this.run(() => this.updateStream()).catch(() => {})
+    }
+    browser.on('targetcreated', tabsChanged)
+    browser.on('targetdestroyed', tabsChanged)
   }
 
   /** Human-readable short id for logs. */
@@ -159,6 +167,7 @@ export class SessionChrome {
     const idx = filtered.indexOf(page)
     this.selectedIndex = idx >= 0 ? idx : filtered.length - 1
     await page.bringToFront().catch(() => {})
+    await this.updateStream()
     this.notify({ kind: 'page-selected', index: this.selectedIndex })
     return page
   }
@@ -175,6 +184,8 @@ export class SessionChrome {
     if (wasSelected) {
       this.selectedIndex = Math.max(0, Math.min(index, (await this.pages()).length - 1))
       await this.selectPage(this.selectedIndex)
+    } else if (index < this.selectedIndex) {
+      this.selectedIndex -= 1
     }
   }
 
@@ -191,13 +202,14 @@ export class SessionChrome {
     const clamped = Math.max(0, Math.min(index, pages.length - 1))
     this.selectedIndex = clamped
     await pages[clamped].bringToFront().catch(() => {})
+    await this.updateStream()
     this.notify({ kind: 'page-selected', index: clamped })
     return pages[clamped]
   }
 
   /** Run one operation on the serial queue. */
   run<T>(fn: () => Promise<T>): Promise<T> {
-    if (this.closed) return Promise.reject(new Error(`Chrome 窗口已关闭（会话 ${this.shortId}）。请先调用 chrome_open 重新打开。`))
+    if (this.closed || this.closedPromise !== null) return Promise.reject(new Error(`Chrome 窗口已关闭 (会话 ${this.shortId}). 请先调用 chrome_open 重新打开.`))
     const next = this.queue.then(async () => {
       this.busyCount += 1
       try {
@@ -268,7 +280,7 @@ export class SessionChrome {
       lastUsedAt: this.lastUsedAt,
       idleDeadline: this.idleDeadlineMs(this.config.idleTimeoutMs),
       lastScreenshot: latestScreenshot(this.screenshotsDir),
-      screencastActive: this.screencastWatchers.size > 0,
+      screencastActive: this.screencastCdp !== null,
       error: null,
     }
   }
@@ -277,18 +289,35 @@ export class SessionChrome {
 
   /** Subscribe a Web UI viewer to the live frame stream. */
   async addScreencastWatcher(token: object): Promise<void> {
-    const first = this.screencastWatchers.size === 0
     this.screencastWatchers.add(token)
     this.touch()
-    if (!first) return
-    await this.run(async () => {
-      if (this.exited || this.screencastCdp !== null) return
-      const page = await this.selected()
-      if (page === undefined) return
+    await this.run(() => this.updateStream())
+  }
+
+  /** 在已有会话队列内更新投屏, 切换目标时不重复排队. */
+  private async updateStream(): Promise<void> {
+    if (this.exited) return
+    const page = this.hasScreencastWatchers() ? await this.selected() : undefined
+    if (page === this.streamingPage) return
+    const previous = this.screencastCdp
+    this.screencastCdp = null
+    this.streamingPage = undefined
+    this.stopFrameHeartbeat()
+    if (previous !== null) {
+      await previous.send('Page.stopScreencast').catch(() => {})
+      await previous.detach().catch(() => {})
+      this.notify({ kind: 'screencast-changed', active: false })
+    }
+    if (page === undefined || !this.hasScreencastWatchers()) return
+    await this.startStream(page)
+  }
+
+  private async startStream(page: Page): Promise<void> {
       let cdp: CDPSession | null = null
       try {
         cdp = await page.target().createCDPSession()
         cdp.on('Page.screencastFrame', (frame: { sessionId: number; data: string; metadata: { deviceWidth: number; deviceHeight: number } }) => {
+          if (this.exited || this.screencastCdp !== cdp) return
           const width = frame.metadata.deviceWidth ?? 0
           const height = frame.metadata.deviceHeight ?? 0
           this.screencastSeq += 1
@@ -298,43 +327,33 @@ export class SessionChrome {
           cdp?.send('Page.screencastFrameAck', { sessionId: frame.sessionId }).catch(() => {})
         })
         await cdp.send('Page.enable')
+        this.screencastCdp = cdp
+        this.streamingPage = page
         await cdp.send('Page.startScreencast', {
           format: 'jpeg',
           quality: this.config.screencastQuality,
           everyNthFrame: this.config.screencastFrameSkip,
         })
-        this.screencastCdp = cdp
+        if (this.exited) return
         this.notify({ kind: 'screencast-changed', active: true })
         // Chrome only emits screencast frames while the compositor repaints
         // (static or occluded pages go silent). The fallback heartbeat
         // force-captures one JPEG whenever the stream stalls, so the Web UI
         // live view never freezes on an idle page.
         this.startFrameHeartbeat()
-      } catch (error) {
+      } catch {
         await cdp?.detach().catch(() => {})
-        this.screencastWatchers.delete(token)
-        throw new Error(`启动实时画面流失败（该 Chrome 版本可能不支持 screencast）：${error instanceof Error ? error.message : String(error)}`)
+        this.screencastCdp = null
+        this.streamingPage = undefined
+        this.notify({ kind: 'screencast-changed', active: false })
       }
-    })
   }
 
   /** Unsubscribe one viewer; the stream stops when the last leaves. */
   async removeScreencastWatcher(token: object): Promise<void> {
     const wasWatching = this.screencastWatchers.delete(token)
     if (!wasWatching || this.screencastWatchers.size > 0) return
-    this.stopFrameHeartbeat()
-    await this.run(async () => {
-      const cdp = this.screencastCdp
-      this.screencastCdp = null
-      if (cdp === null) return
-      try {
-        await cdp.send('Page.stopScreencast')
-      } catch {
-        // Best-effort: the page may already be gone.
-      }
-      await cdp.detach().catch(() => {})
-      this.notify({ kind: 'screencast-changed', active: false })
-    })
+    await this.run(() => this.updateStream())
   }
 
   hasScreencastWatchers(): boolean {
@@ -367,10 +386,11 @@ export class SessionChrome {
   private async heartbeatCapture(): Promise<void> {
     if (this.hasScreencastWatchers() === false || this.exited) return
     if (Date.now() - this.lastFrameAt < FRAME_STALL_MS) return
-    const page = await this.selected()
+    const page = this.streamingPage
     if (page === undefined) return
     try {
       const { buffer, width, height } = await captureScreenshot(page, { fullPage: false, format: 'jpeg', quality: 55 })
+      if (this.exited || this.streamingPage !== page) return
       this.screencastSeq += 1
       this.lastFrameAt = Date.now()
       this.onFrame?.({ data: buffer.toString('base64'), seq: this.screencastSeq, width, height })
@@ -391,6 +411,7 @@ export class SessionChrome {
       this.closed = true
       this.exited = true
       this.stopFrameHeartbeat()
+      this.screencastWatchers.clear()
       if (this.browser.connected) {
         // Adopted instances need a hard CDP Browser.close (browser.close()
         // on a connected browser only disconnects the client and would
@@ -424,6 +445,9 @@ export class ChromeManager {
   private sessions = new Map<string, SessionChrome>()
   /** In-flight launches (single-flight per session: concurrent chrome_open dedupes). */
   private launching = new Map<string, Promise<SessionChrome>>()
+  private readonly closing = new Map<string, Promise<void>>()
+  private readonly opened = new Set<(session: SessionChrome) => void>()
+  private disposal: Promise<void> | undefined
   private executable: { path: string; name: string } | null = null
   private readonly idleTimer: ReturnType<typeof setInterval>
   /** The launch path in force (production launch, or an injected test seam). */
@@ -549,6 +573,20 @@ export class ChromeManager {
     return this.sessions.get(sessionId)
   }
 
+  /** 工具和管理面板共用同一条就绪通知, 观察者无需靠轮询发现窗口. */
+  onOpened(listener: (session: SessionChrome) => void): () => void {
+    this.opened.add(listener)
+    return () => { this.opened.delete(listener) }
+  }
+
+  screenshotsDir(sessionId: string): string {
+    return join(this.dataRoot, SESSIONS_DIR, sessionId, SCREENSHOTS_DIR)
+  }
+
+  private assertOpening(sessionId: string): void {
+    if (this.disposal !== undefined || this.closing.has(sessionId)) throw new Error('Chrome 窗口正在关闭')
+  }
+
   /**
    * Get or launch the session window (single-flight per session).
    *
@@ -559,6 +597,9 @@ export class ChromeManager {
    * manual close therefore transparently reopens the window.
    */
   async getOrLaunch(sessionId: string, url?: string): Promise<SessionChrome> {
+    const closing = this.closing.get(sessionId)
+    if (closing !== undefined) await closing
+    this.assertOpening(sessionId)
     const existing = this.sessions.get(sessionId)
     if (existing !== undefined) {
       if (existing.isAlive()) {
@@ -579,13 +620,16 @@ export class ChromeManager {
   /** Launch body (owns failure cleanup). */
   private async doLaunch(sessionId: string, url?: string): Promise<SessionChrome> {
     const dirs = await this.extensionDirs()
+    this.assertOpening(sessionId)
     const { browser, adopted } = await this.launchChrome(sessionId, dirs)
-    const session = new SessionChrome(sessionId, browser, this.dataRoot, this.config, adopted)
-    this.sessions.set(sessionId, session)
+    let session: SessionChrome | undefined
     try {
+      session = new SessionChrome(sessionId, browser, this.dataRoot, this.config, adopted)
+      this.assertOpening(sessionId)
       // Extensions first, so the tab this launch navigates below already has
       // their content scripts.
       await this.syncExtensions(browser, dirs)
+      this.assertOpening(sessionId)
       // The whole point of the plugin is a VISIBLE window: a DSH host that
       // itself started hidden (task scheduler / hidden shortcut) passes the
       // hidden state down to Chrome. Force the window onto the desktop.
@@ -603,28 +647,40 @@ export class ChromeManager {
       } else if (url !== undefined) {
         await session.ensurePage().then((page) => page.goto(normalizeUrl(url), { waitUntil: 'domcontentloaded', timeout: 15000 })).catch(() => {})
       }
+      this.assertOpening(sessionId)
+      if (!session.isAlive()) throw new Error('Chrome 在启动期间已退出')
+      this.sessions.set(sessionId, session)
+      for (const listen of this.opened) listen(session)
       session.notify({ kind: 'opened' })
       return session
     } catch (error) {
-      await session.close()
+      if (session !== undefined) await session.close()
+      else if (adopted) await closeBrowserHard(browser)
+      else await browser.close().catch(() => {})
       this.sessions.delete(sessionId)
       throw error
     }
   }
 
   /** Close one session window (no-op when absent). */
-  async close(sessionId: string): Promise<void> {
+  close(sessionId: string): Promise<void> {
+    const pending = this.closing.get(sessionId)
+    if (pending !== undefined) return pending
     const session = this.sessions.get(sessionId)
-    if (session === undefined) return
-    await session.close()
+    const launch = this.launching.get(sessionId)
     this.sessions.delete(sessionId)
+    const closing = Promise.resolve().then(async () => {
+      const target = session ?? await launch?.catch(() => undefined)
+      await target?.close()
+    }).finally(() => { this.closing.delete(sessionId) })
+    this.closing.set(sessionId, closing)
+    return closing
   }
 
   /** Close every window (host shutdown / plugin unload). */
   async closeAll(): Promise<void> {
-    const all = [...this.sessions.values()]
-    this.sessions.clear()
-    await Promise.allSettled(all.map((session) => session.close()))
+    const ids = new Set([...this.sessions.keys(), ...this.launching.keys(), ...this.closing.keys()])
+    await Promise.all([...ids].map(id => this.close(id)))
   }
 
   /** Iterate all live sessions (API/status use). */
@@ -644,8 +700,10 @@ export class ChromeManager {
     }
   }
 
-  /** Stop the idle timer (plugin disposal). */
-  dispose(): void {
+  /** 卸载时拒绝新启动, 等待所有已经启动或正在关闭的窗口回收. */
+  dispose(): Promise<void> {
     clearInterval(this.idleTimer)
+    this.opened.clear()
+    return this.disposal ??= this.closeAll()
   }
 }
