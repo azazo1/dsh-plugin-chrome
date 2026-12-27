@@ -50,7 +50,7 @@ Restart DSH after installing — a **Chrome** tab appears at the top of every co
 
 Desktop uses the `desktop` profile, which the Electron application owns exclusively: `dsh plugin` refuses `--profile desktop`, so install the same package (or local directory) from the application's plugin-manager page and restart the app.
 
-The plugin requires DSH `^0.3.0-rc.1` and React 19. Its DSH peer dependencies use the same range, and development dependencies pin DSH `0.3.0-rc.1`. Web and Desktop share the same build.
+The plugin requires DSH `^0.4.0-rc.1` and React 19. Its DSH peer dependencies use the same range, and development dependencies pin DSH `0.4.0-rc.1`. Web and Desktop share the same build.
 
 > If your profile's `cordis.patch.yml` still carries an old manual mount line for `dsh-plugin-chrome` (from local development), remove it before installing through the CLI to avoid double-mounting.
 

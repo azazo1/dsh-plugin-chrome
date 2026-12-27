@@ -50,7 +50,7 @@ npx -p @deepseek-ai/dsh dsh plugin --profile web add D:/harness/dsh-plugin-chrom
 
 桌面端装进 `desktop` profile, 它由 Electron 应用独占管理: `dsh plugin` 会拒绝 `--profile desktop`, 所以要在应用内的插件管理器页面填同一个包名或本地目录, 装上后重启应用.
 
-本插件要求 DSH `^0.3.0-rc.1` 和 React 19. DSH 的 peerDependencies 使用同一版本范围, devDependencies 固定为 `0.3.0-rc.1`. Web 和桌面端共用同一份构建产物.
+本插件要求 DSH `^0.4.0-rc.1` 和 React 19. DSH 的 peerDependencies 使用同一版本范围, devDependencies 固定为 `0.4.0-rc.1`. Web 和桌面端共用同一份构建产物.
 
 > 若你的 profile 的 `cordis.patch.yml` 里还留着早期本地开发时手动挂载的 `dsh-plugin-chrome` 行，请先删掉再走 CLI 安装，避免双挂载（两个 host 半、两个 Chrome 管理器）。
 
